@@ -16,6 +16,7 @@ import { ProductReveal, ProductRevealProps } from "./components/ProductReveal";
 import { CaptionOverlay, WordCaption } from "./components/CaptionOverlay";
 import { CollageBurst, CollageBurstProps } from "./CollageBurst";
 import { LyricOverlay, LyricOverlayProps, calculateLyricOverlayMetadata } from "./LyricOverlay";
+import { LayoutCaptionVideo, LayoutCaptionVideoProps, calculateLayoutCaptionMetadata } from "./LayoutCaptionVideo";
 
 // ---------------------------------------------------------------------------
 // Theme System — prevents every video from looking like dark fintech
@@ -283,6 +284,21 @@ export const Root: React.FC = () => {
           curtainEndSeconds: 3.0,
           clips: [],
         } as CollageBurstProps}
+      />
+      <Composition
+        id="LayoutCaptionVideo"
+        component={LayoutCaptionVideo}
+        width={1080}
+        height={1920}
+        fps={30}
+        durationInFrames={30}
+        defaultProps={{
+          width: 1080, height: 1920, fps: 30, durationInFrames: 30,
+          videoFile: "video.mp4", fontFile: "font.otf",
+          color: "#FFFFFF", highlightColor: "#FFD400", outlineColor: "#000000", outlinePx: 5,
+          cues: [],
+        } as LayoutCaptionVideoProps}
+        calculateMetadata={calculateLayoutCaptionMetadata}
       />
       <Composition
         id="LyricOverlay"

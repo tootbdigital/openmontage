@@ -2813,15 +2813,23 @@ class VideoCompose(BaseTool):
             return ToolResult(success=False, error=f"Subtitle file not found: {subtitle_path}")
 
         style = inputs.get("subtitle_style", {})
-        ass_style = self._build_subtitle_style(style)
         sub_escaped = str(subtitle_path.resolve()).replace("\\", "/").replace(":", "\\:")
         codec = inputs.get("codec", "libx264")
         crf = inputs.get("crf", 23)
+        if subtitle_path.suffix.lower() == ".ass" and not style:
+            # An authored ASS (e.g. from caption_layout) already fixes canvas, sizes and positions:
+            # burn it as is. force_style would override the authored styles.
+            vf, renderer = f"ass='{sub_escaped}'", "libass:ass-as-authored"
+        else:
+            # Note: libass lays an SRT out on a 384x288 canvas; FontSize/MarginV here are in that
+            # canvas's units, not output pixels. Use caption_layout for pixel-exact placement.
+            vf = f"subtitles='{sub_escaped}':force_style='{self._build_subtitle_style(style)}'"
+            renderer = "libass:srt+force_style(384x288 canvas)"
 
         cmd = [
             "ffmpeg", "-y",
             "-i", str(input_path),
-            "-vf", f"subtitles='{sub_escaped}':force_style='{ass_style}'",
+            "-vf", vf,
             "-c:v", codec, "-crf", str(crf),
             "-c:a", "copy",
             str(output_path),
@@ -2834,6 +2842,8 @@ class VideoCompose(BaseTool):
             data={
                 "operation": "burn_subtitles",
                 "output": str(output_path),
+                "renderer": renderer,
+                "video_filter": vf,
             },
             artifacts=[str(output_path)],
         )
