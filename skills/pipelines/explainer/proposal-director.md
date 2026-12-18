@@ -37,7 +37,7 @@ A `render_runtime_selection` decision with only one option considered when both 
 | Schema | `schemas/artifacts/proposal_packet.schema.json` | Artifact validation |
 | Prior artifact | `research_brief` from Research Director | Raw research findings |
 | Pipeline manifest | `pipeline_defs/animated-explainer.yaml` | Stage and tool definitions |
-| Tool registry | `support_envelope()` output | What's actually available right now |
+| Tool registry | `provider_menu_summary()` output | What's actually available right now |
 | Cost tracker | `tools/cost_tracker.py` | Cost estimation data |
 | Style playbooks | `styles/*.yaml` | Available visual styles |
 | Meta skill | `skills/meta/taste-direction.md` | Design read, taste dials, reference strategy |
@@ -88,17 +88,15 @@ Read the `research_brief` thoroughly. Extract:
 
 ### Step 2: Run Preflight
 
-Before designing concepts, know what tools are available:
+Before designing concepts, know what tools are available. Print the compact preflight summary:
 
 ```bash
-python -c "from tools.tool_registry import registry; import json; registry.discover(); print(json.dumps(registry.support_envelope(), indent=2))"
+python -c "from tools.tool_registry import registry; import json; registry.discover(); print(json.dumps(registry.provider_menu_summary(), indent=2))"
 ```
 
-Also check the capability catalog:
+Present `capabilities`, `composition_runtimes`, `setup_offers`, and `runtime_warnings` from that summary. See AGENT_GUIDE.md > Mandatory Preflight.
 
-```bash
-python -c "from tools.tool_registry import registry; import json; registry.discover(); print(json.dumps(registry.capability_catalog(), indent=2))"
-```
+`registry.support_envelope()` is for debugging a specific tool when the summary is not enough. It is not the default preflight print.
 
 Record:
 - Which TTS providers are available — run `registry.get_by_capability("tts")` and check status

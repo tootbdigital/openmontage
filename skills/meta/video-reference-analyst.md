@@ -110,13 +110,15 @@ See `skills/creative/video-gen-prompting.md` for primitive definitions and the c
 
 ### Step 2: Capability Audit
 
-Run standard preflight:
+Run standard preflight. Print the compact summary:
 
 ```bash
-python -c "from tools.tool_registry import registry; import json; registry.discover(); print(json.dumps(registry.support_envelope(), indent=2))"
-python -c "from tools.tool_registry import registry; import json; registry.discover(); print(json.dumps(registry.provider_menu(), indent=2))"
-python -c "from tools.tool_registry import registry; import json; registry.discover(); print(json.dumps(registry.capability_catalog(), indent=2))"
+python -c "from tools.tool_registry import registry; import json; registry.discover(); print(json.dumps(registry.provider_menu_summary(), indent=2))"
 ```
+
+Present `capabilities`, `composition_runtimes`, `setup_offers`, and `runtime_warnings` from that summary. See AGENT_GUIDE.md > Mandatory Preflight.
+
+`registry.support_envelope()` is for debugging a specific tool when the summary is not enough. It is not the default preflight print.
 
 Map the reference video's requirements against available capabilities:
 
@@ -145,7 +147,7 @@ Be honest about gaps. If video generation is needed but unavailable, say so clea
 "This reference uses generated sci-fi footage. Right now you don't have any video
 generation providers configured. Here are your options:
 
-• Add the gateway or provider key recommended by `provider_menu()` for video generation
+• Add the gateway or provider key listed in `provider_menu_summary()` `setup_offers` for video generation
 • If multiple provider options are available, summarize the tradeoffs and recommend one based on the user's brief
 • Proceed without video gen → I'll use stock footage + Remotion animations instead
   (different feel, but still works)
