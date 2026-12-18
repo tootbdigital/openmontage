@@ -158,7 +158,7 @@ speculative model strings.
 |-------|-----------------|--------|--------|-----------------------|---------------|
 | **Gemini Omni Flash** | Google `gemini_omni_video` (`gemini-omni-1.1-flash`) | `gemini_omni_fal` (T2V, I2V, references, editing) | `runway_video` model `gemini_omni_flash` | Legacy `GeminiVideoOmni` mapping is not a stable 1.1 fallback; migrate separately to `GeminiVideoOmniV2` | Not available as local weights |
 | **Seedance 2.5** | Volcengine `seedance_ark` model variant `2.5` | `seedance_video` model version `2.5` | `runway_video` model `seedance2_5` | `ByteDance2TextToVideoNode` (hosted, paid credits) | Not available as local weights |
-| **MiniMax H3** | `minimax_video` model `MiniMax-H3` | `minimax_fal_video` (`hailuo-03`) | `runway_video` model `hailuo3` | `MinimaxHailuo03TextToVideoNode` (hosted, paid credits) | Supported with official open weights and an exported API workflow |
+| **MiniMax H3** | `minimax_video` model `MiniMax-H3` | `minimax_fal_video` (`hailuo-03`) | `runway_video` model `hailuo3` | `MinimaxHailuo03TextToVideoNode` (hosted, paid credits) | Built-in H3-Base graph via `comfyui_video` (`minimax_h3_local`) |
 | **HappyWan** | Alibaba Model Studio (`happywan`, `happywan-prime`); no direct adapter yet | `happywan_fal_video` (T2V, I2V with optional last frame, references incl. video/audio; 2–45 s, native audio) | Not offered | Not offered | Not available as local weights |
 | **Pika H3 Flex** | Pika API `pika_video` model `pika-h3-flex` | Not offered | Not offered | Not offered | Open-weight LoRA adapters on Hugging Face for a MiniMax H3 ComfyUI graph via `comfyui_video` custom workflows (community path, unverified) |
 
@@ -458,7 +458,10 @@ contract (`POST /v2/video_generation`, then
 `GET /v2/query/video_generation/{task_id}`) and supports 4–15 second 2K clips.
 Older Hailuo models continue to use the v1 API. MiniMax H3 reference generation
 can combine images, video, and audio; reference audio requires a visual
-reference.
+reference. The hosted API runs MiniMax's non-public H3-Context-IR preprocessor
+over the prompt and offers 2K output; those two capabilities do not exist in
+the open weights. For local weights in ComfyUI, see the `minimax_h3_local`
+recipe below and the `minimax-h3` skill.
 
 #### Pricing
 
@@ -1426,14 +1429,47 @@ piper --download-dir ~/.piper/models --model en_US-lessac-medium
 override).
 
 The bundled WAN 2.2 workflows and caller-supplied local workflows execute on
-the ComfyUI machine. MiniMax H3 is available as an official open-weight local
-workflow; pass the official workflow exported in API format using
-`workflow_json` or `workflow_path`, plus its `output_node`.
+the ComfyUI machine. MiniMax H3 is available as an open-weight local path:
+`minimax_h3_local` builds the official H3-Base graph itself (no exported
+workflow needed), and still accepts `workflow_json`/`workflow_path` plus
+`output_node` for a custom graph.
 
-The MiniMax H3 local stack includes the pruned INT8 diffusion model, Qwen3-VL
-text encoder, video VAE, and audio VAE. OpenMontage exposes the official
-download URLs and destination folders in tool metadata rather than silently
-downloading large weights.
+#### MiniMax H3 local recipe
+
+- **Prompt:** H3-Base takes the official three-field prompt
+  (`integrated_multimodal_description`, `overall_soundscape`,
+  `non_diegetic_music`). Use `minimax_h3_prompt` or pass `prompt`/`script`/
+  `scene_plan`/`shots` to `comfyui_video`; both build and validate it. Shot 1
+  has no timestamp; later shots use `At MM:SS.mmm, the camera cuts to`.
+  Dialogue is `<d>[Language] text</d>` with `(S1)`-style speaker IDs outside
+  the block. No negative-prompt lists; the viral `[0s-2s]` timecode template
+  only works behind the hosted Context-IR preprocessor.
+- **Settings:** CFG 1.0 only (distilled, CFG-free), >=20 steps (default 20;
+  4/8 steps require a turbo LoRA custom workflow), 24 fps, 17k+5 frame grid
+  (5 s = 124, 10 s = 243, 15 s = 362), 32-px canvas with 768 px short-edge
+  ceiling (default 864x480 at 0.4 MP), sampler `res_multistep`, scheduler
+  `simple`, denoise 1.0, video + audio VAEs connected (joint stereo audio).
+- **Checkpoints:** `fl2va` for text/first-frame/first+last-frame; `ref2va` for
+  reference images (built-in builder wires up to 9 images; video/audio
+  references need a custom workflow). They are different checkpoints; using
+  the wrong one fails silently in ComfyUI, so OpenMontage picks by task and
+  rejects mismatches in custom graphs.
+- **Quantization:** auto-selects the highest installed rung that fits GPU VRAM
+  across denoiser + Qwen3-VL text encoder + both VAEs: GGUF Q8_0/Q6_K/Q5_0/
+  Q4_K/Q3_K/Q2_K from `unsloth/MiniMax-H3-GGUF`, or Comfy-Org safetensors.
+  Q2_K is the smallest published rung. On a 128 GB GPU Q8_0 (~20 GiB) +
+  Q4_K_M text encoder (~17 GiB) run without offload; a 24 GB GPU falls back to
+  Q2_K-class with offload. ComfyUI >=0.30.0 is required (`MiniMaxH3*` nodes);
+  GGUF loaders come from ComfyUI-GGUF.
+- **Limits:** open weights cap at a 768 px short edge; 2K
+  (H3-Regenerate-2K), H3-Context-IR and the Prompt Optimizer are hosted-only
+  and not open source. There is no official negative prompt. The MiniMax H3
+  Community License excludes the EU, UK, South Korea and the US from the
+  open-weight applicable territory; commercial use in Spain needs a separate
+  license form from MiniMax (not legal advice).
+
+OpenMontage exposes official download URLs and destination folders in tool
+metadata rather than silently downloading large weights.
 
 The same tool also supports these ComfyUI Partner Nodes:
 
@@ -1442,7 +1478,7 @@ The same tool also supports these ComfyUI Partner Nodes:
 | `gemini_omni_flash` (legacy preview) | `GeminiVideoOmni` | Hosted Partner Node; separate from the stable direct `gemini_omni_video` adapter | ~$0.146/sec |
 | `seedance_2.5` | `ByteDance2TextToVideoNode` | Hosted Partner Node | ~$0.148/sec 480p; ~$0.333/sec 720p |
 | `minimax_h3_api` | `MinimaxHailuo03TextToVideoNode` | Hosted Partner Node | ~$0.129/sec 768P; ~$0.186/sec 2K |
-| `minimax_h3_local` | official MiniMax H3 graph | Local GPU | No API charge |
+| `minimax_h3_local` | built-in H3-Base graph (fl2va/ref2va) | Local GPU | No API charge |
 
 Partner Nodes are not offline: they require current ComfyUI, network access, a
 logged-in Comfy account, and prepaid credits. Prices are estimates converted

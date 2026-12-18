@@ -174,6 +174,21 @@ class ComfyUIClient:
         except Exception:
             return False
 
+    def gpu_vram_mb(self) -> float | None:
+        """Total VRAM of the first CUDA device in MB, or None if unknown."""
+        try:
+            resp = requests.get(f"{self.server_url}/system_stats", timeout=5)
+            resp.raise_for_status()
+            devices = resp.json().get("devices") or []
+            if not devices:
+                return None
+            total = devices[0].get("vram_total")
+            if isinstance(total, (int, float)) and total > 0:
+                return float(total) / (1024 * 1024)
+        except Exception:
+            return None
+        return None
+
     # ------------------------------------------------------------------
     # Model discovery
     # ------------------------------------------------------------------
@@ -194,8 +209,10 @@ class ComfyUIClient:
         node_to_key = {
             "CheckpointLoaderSimple": ("ckpt_name", "checkpoints"),
             "UNETLoader": ("unet_name", "diffusion_models"),
+            "UnetLoaderGGUF": ("unet_name", "diffusion_models"),
             "VAELoader": ("vae_name", "vae"),
             "CLIPLoader": ("clip_name", "clip"),
+            "CLIPLoaderGGUF": ("clip_name", "clip"),
             "LoraLoaderModelOnly": ("lora_name", "loras"),
         }
         result: dict[str, list[str]] = {}
@@ -213,9 +230,12 @@ class ComfyUIClient:
                     .get(field, [[]])[0]
                 )
                 if isinstance(options, list):
-                    result[group] = options
+                    bucket = result.setdefault(group, [])
+                    for option in options:
+                        if option not in bucket:
+                            bucket.append(option)
             except Exception:
-                result[group] = []
+                result.setdefault(group, [])
         return result
 
     def check_models(self, required: list[str]) -> tuple[list[str], list[str]]:

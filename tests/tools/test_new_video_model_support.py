@@ -291,5 +291,7 @@ def test_comfyui_partner_workflows_and_local_h3_metadata():
 
     local = tool.execute({"prompt": "x", "model_family": "minimax_h3_local"})
     assert not local.success
-    assert local.data["model"] == "MiniMax-H3"
-    assert len(local.data["model_stack"]) == 4
+    assert "ComfyUI" in local.error
+    from tools._comfyui.metadata import BUNDLED_MODEL_STACKS
+
+    assert len(BUNDLED_MODEL_STACKS["minimax-h3-local"]) == 4

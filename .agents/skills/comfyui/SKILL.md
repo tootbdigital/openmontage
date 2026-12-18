@@ -23,9 +23,14 @@ Use this skill before calling `comfyui_image`, `comfyui_video`, or `comfyui_musi
   require network access, a logged-in Comfy account, and prepaid credits.
 - Do not describe Partner Nodes as local, offline, or free merely because the
   graph runs in a local ComfyUI process.
-- `minimax_h3_local` is a separate open-weight path. It requires the official
-  MiniMax H3 workflow exported in API format, its `output_node`, and the model
-  stack reported by the tool.
+- `minimax_h3_local` is a separate open-weight path. Without a custom workflow
+  OpenMontage builds the official H3-Base graph itself (fl2va or ref2va by
+  operation, CFG 1.0, >=20 steps, 17k+5 frames at 24 fps, 32-px canvas up to
+  768p, `res_multistep`/`simple`, both VAEs connected, highest quant that fits
+  the GPU). It also accepts a custom `workflow_json`/`workflow_path` +
+  `output_node`; CFG/steps/checkpoint-node mismatches are rejected and the H3
+  prompt node is rewritten to the official inspectable format. See the
+  `minimax-h3` skill for prompt structure and licensing limits.
 
 ## Choosing a Workflow
 

@@ -8,6 +8,7 @@ via the ``workflow_json`` input.
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -30,17 +31,110 @@ from tools._comfyui.client import ComfyUIClient, ComfyUIError
 from tools._comfyui.metadata import (
     BUNDLED_MODEL_STACKS,
     COMFYUI_SETUP_OFFER,
+    H3ModelSelectionError,
+    H3_QUANT_RUNGS,
     missing_models_payload,
     model_stack,
+    resolve_h3_model_plan,
     workflow_hash,
 )
 from tools.video._shared import probe_output
+from tools.video.minimax_h3_prompt import (
+    DEFAULT_STYLE,
+    H3PromptError,
+    build_h3_prompt,
+    h3_prompt_warnings,
+)
 
 _WORKFLOWS = Path(__file__).resolve().parent.parent / "_comfyui" / "workflows"
 
 # Output node IDs in the bundled workflows
 _T2V_OUTPUT_NODE = "16"
 _I2V_OUTPUT_NODE = "108"
+
+# Built-in local MiniMax H3 recipe (official ComfyUI graph + open weights).
+_H3_OUTPUT_NODE = "16"
+_H3_SAMPLER = "res_multistep"
+_H3_SCHEDULER = "simple"
+_H3_FPS = 24
+_H3_DEFAULT_STEPS = 20
+_H3_MIN_STEPS = 20
+_H3_CANVAS_MULTIPLE = 32
+_H3_MAX_SHORT_EDGE = 768
+_H3_MAX_PIXELS = 768 * 1344
+_H3_MIN_FRAMES = 124
+_H3_MAX_FRAMES = 362
+_H3_CONDITIONING_NODES = ("MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo")
+_H3_OPERATION_VARIANTS = {
+    "text_to_video": "fl2va",
+    "image_to_video": "fl2va",
+    "first_last_frame_to_video": "fl2va",
+    "fl2va": "fl2va",
+    "reference_to_video": "ref2va",
+    "ref2va": "ref2va",
+}
+
+
+def h3_frame_length(
+    duration: float | None = None, num_frames: int | None = None
+) -> int:
+    """Snap to H3's 17k+5 frame grid at 24 fps (5s = 124, 10s = 243)."""
+    if num_frames is not None:
+        raw = int(num_frames)
+    else:
+        seconds = float(duration) if duration is not None else 5.0
+        raw = max(5, int(round(seconds * _H3_FPS)))
+    frames = max(5, raw)
+    frames += (5 - frames % 17) % 17
+    while frames < _H3_MIN_FRAMES:
+        frames += 17
+    if frames > _H3_MAX_FRAMES:
+        raise ValueError(
+            f"MiniMax H3 open weights are trained on 5-15s clips "
+            f"(17k+5 frames, {_H3_MIN_FRAMES}-{_H3_MAX_FRAMES} at 24 fps); "
+            f"{raw} frames snaps to {frames}. Shorten the duration."
+        )
+    return frames
+
+
+def h3_canvas(
+    width: int | None = None,
+    height: int | None = None,
+    aspect_ratio: str = "16:9",
+    megapixels: float = 0.4,
+) -> tuple[int, int]:
+    """Return a 32-aligned H3 canvas capped at the local 768p ceiling."""
+
+    def snap(value: float) -> int:
+        return max(_H3_CANVAS_MULTIPLE, int(round(float(value) / _H3_CANVAS_MULTIPLE)) * _H3_CANVAS_MULTIPLE)
+
+    if width is None and height is None:
+        numerator, _, denominator = str(aspect_ratio).partition(":")
+        try:
+            ratio = float(numerator) / float(denominator)
+        except (ValueError, ZeroDivisionError):
+            ratio = 16 / 9
+        long_ratio = max(ratio, 1.0 / ratio)
+        short = min(
+            snap(math.sqrt(megapixels * 1_000_000 / long_ratio)),
+            _H3_MAX_SHORT_EDGE,
+        )
+        long_edge = snap(short * long_ratio)
+        w, h = (long_edge, short) if ratio >= 1 else (short, long_edge)
+    elif width is None or height is None:
+        raise ValueError(
+            "MiniMax H3 local needs both width and height, or neither "
+            "(omit both to derive 0.4 MP from aspect_ratio)."
+        )
+    else:
+        w, h = snap(width), snap(height)
+    if min(w, h) > _H3_MAX_SHORT_EDGE or w * h > _H3_MAX_PIXELS:
+        raise ValueError(
+            f"MiniMax H3 open weights cap the canvas at a 768px short edge "
+            f"and {_H3_MAX_PIXELS} pixels; snapped {w}x{h} exceeds that. "
+            "2K is hosted-only (H3-Regenerate-2K / hosted API)."
+        )
+    return w, h
 
 # Models required by the bundled WAN 2.2 workflows
 _REQUIRED_MODELS_COMMON = [
@@ -89,6 +183,17 @@ _RESOURCE_PROFILES = {
             "Wan 2.2 GGUF / quantized community workflows",
         ],
     },
+    "minimax_h3_local": {
+        "vram_mb": "24000-128000",
+        "ram_mb": "32000-128000",
+        "applies_to": (
+            "Built-in local MiniMax H3 workflow. Auto-selects the highest GGUF "
+            "quant / Comfy-Org checkpoint that fits the GPU alongside the "
+            "Qwen3-VL text encoder and both VAEs. Q8_0 (20 GiB) + Q4_K_M "
+            "encoder (17 GiB) fit a 128 GB GPU without offload; a 24 GB GPU "
+            "falls back to Q2_K-class denoiser with offload."
+        ),
+    },
 }
 
 
@@ -135,6 +240,7 @@ class ComfyUIVideo(BaseTool):
         "seedance_2_5_partner_node": True,
         "minimax_h3_partner_node": True,
         "minimax_h3_local_weights": True,
+        "minimax_h3_local_builtin_workflow": True,
     }
     best_for = [
         "local GPU video generation without API costs",
@@ -163,7 +269,12 @@ class ComfyUIVideo(BaseTool):
             },
             "operation": {
                 "type": "string",
-                "enum": ["text_to_video", "image_to_video"],
+                "enum": [
+                    "text_to_video",
+                    "image_to_video",
+                    "first_last_frame_to_video",
+                    "reference_to_video",
+                ],
                 "default": "text_to_video",
             },
             "model_family": {
@@ -178,9 +289,11 @@ class ComfyUIVideo(BaseTool):
                 ],
                 "default": "wan2.2",
                 "description": (
-                    "Built-in execution family. The three *_api/hosted families use "
-                    "ComfyUI Partner Nodes and credits; minimax_h3_local uses open weights "
-                    "through a caller-supplied official/custom workflow."
+                    "Built-in execution family. The *_api/hosted families use "
+                    "ComfyUI Partner Nodes and credits. minimax_h3_local builds "
+                    "the official H3-Base graph on the fly (fl2va or ref2va "
+                    "chosen from the task) and still accepts workflow_json/"
+                    "workflow_path for a custom graph."
                 ),
             },
             "reference_image_path": {
@@ -190,6 +303,88 @@ class ComfyUIVideo(BaseTool):
             "reference_image_url": {
                 "type": "string",
                 "description": "URL of reference image (for image_to_video, downloaded first)",
+            },
+            "last_image_path": {
+                "type": "string",
+                "description": (
+                    "Local path to the last frame (MiniMax H3 fl2va, or L2VA "
+                    "when given without a first frame)."
+                ),
+            },
+            "reference_image_paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Up to 9 local reference images for MiniMax H3 ref2va "
+                    "(operation reference_to_video). Reference them in the "
+                    "prompt as <Picture 1>, <Picture 2>..."
+                ),
+            },
+            "script": {
+                "type": "object",
+                "description": (
+                    "OpenMontage script artifact. MiniMax H3 local converts its "
+                    "sections into official shot blocks and voiceover dialogue."
+                ),
+            },
+            "scene_plan": {
+                "type": "object",
+                "description": (
+                    "OpenMontage scene_plan artifact. MiniMax H3 local converts "
+                    "scenes into official shot blocks (pair with script for "
+                    "voiceover)."
+                ),
+            },
+            "shots": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": (
+                    "Explicit structured shots for MiniMax H3 local: "
+                    "description, start_seconds (shot 2+), camera, speaker, "
+                    "dialogue, language, voiceover."
+                ),
+            },
+            "language": {"type": "string", "default": "English"},
+            "style": {
+                "type": "string",
+                "description": "Style phrase opening [Shot 1] for MiniMax H3 local.",
+            },
+            "soundscape": {
+                "type": "string",
+                "description": "overall_soundscape text for MiniMax H3 local.",
+            },
+            "music": {
+                "type": "string",
+                "description": "non_diegetic_music text for MiniMax H3 local (default N/A).",
+            },
+            "silent": {"type": "boolean", "default": False},
+            "h3_variant": {
+                "type": "string",
+                "enum": ["auto", "fl2va", "ref2va"],
+                "default": "auto",
+                "description": (
+                    "MiniMax H3 checkpoint task. auto picks fl2va for text/first/"
+                    "last-frame work and ref2va when reference inputs are given."
+                ),
+            },
+            "h3_quant": {
+                "type": "string",
+                "description": (
+                    "MiniMax H3 local quant rung (e.g. Q8_0, Q4_K, Q2_K) or "
+                    "exact filename. Default auto picks the highest installed "
+                    "quant that fits the GPU."
+                ),
+            },
+            "steps": {
+                "type": "integer",
+                "description": (
+                    "Sampling steps for MiniMax H3 local. Minimum 20; the 4/8 "
+                    "step turbo recipe needs an explicit LoRA custom workflow."
+                ),
+            },
+            "cfg": {
+                "type": "number",
+                "description": "Must be 1.0 for MiniMax H3 (distilled, CFG-free).",
             },
             "width": {
                 "type": "integer",
@@ -355,6 +550,25 @@ class ComfyUIVideo(BaseTool):
         info["bundled_model_stacks"] = {
             "text_to_video": BUNDLED_MODEL_STACKS["wan22-t2v-4step"],
             "image_to_video": BUNDLED_MODEL_STACKS["wan22-i2v-4step"],
+            "minimax_h3_local": BUNDLED_MODEL_STACKS["minimax-h3-local"],
+        }
+        info["minimax_h3_local"] = {
+            "quant_rungs": {
+                variant: [rung for rung, _, _ in rungs]
+                for variant, rungs in H3_QUANT_RUNGS.items()
+            },
+            "defaults": {
+                "cfg": 1.0,
+                "steps": _H3_DEFAULT_STEPS,
+                "sampler": _H3_SAMPLER,
+                "scheduler": _H3_SCHEDULER,
+                "fps": _H3_FPS,
+                "canvas_default_mp": 0.4,
+                "canvas_default_16x9": list(h3_canvas()),
+                "frame_grid": "17k+5 (124 = 5s, 243 = 10s)",
+                "max_short_edge": _H3_MAX_SHORT_EDGE,
+            },
+            "prompt_format": "H3-Base three-field prompt (see minimax_h3_prompt tool)",
         }
         info["resource_profile_note"] = (
             "The top-level resource_profile is a ComfyUI provider floor, not a "
@@ -426,20 +640,6 @@ class ComfyUIVideo(BaseTool):
                 error="LTX-2.5 local requires an installed model stack and an exported ComfyUI API workflow via workflow_path/workflow_json plus output_node. No older LTX or WAN fallback is performed.",
                 data={"model": "LTX-2.5", "setup_required": True},
             )
-        if model_family == "minimax_h3_local" and not custom_workflow:
-            return ToolResult(
-                success=False,
-                data={
-                    "provider": "comfyui",
-                    "model": "MiniMax-H3",
-                    "workflow_template": "https://github.com/Comfy-Org/workflow_templates/blob/main/templates/video_minimax_h3_t2v.json",
-                    "model_stack": BUNDLED_MODEL_STACKS["minimax-h3-local"],
-                },
-                error=(
-                    "minimax_h3_local requires the official MiniMax H3 ComfyUI workflow "
-                    "exported in API format via workflow_json/workflow_path plus output_node."
-                ),
-            )
         if (
             model_family in partner_nodes
             and inputs.get("operation", "text_to_video") != "text_to_video"
@@ -459,6 +659,30 @@ class ComfyUIVideo(BaseTool):
                     "knows which ComfyUI node to download artifacts from."
                 ),
             )
+
+        h3_local_builtin = model_family == "minimax_h3_local" and not custom_workflow
+        h3_variant: str | None = None
+        h3_settings: dict[str, Any] | None = None
+        h3_prompt: str | None = None
+        if h3_local_builtin:
+            try:
+                h3_variant = self._h3_variant(inputs)
+                h3_settings = self._h3_settings(inputs, h3_variant)
+                h3_prompt = self._h3_prompt_for(
+                    inputs,
+                    self._h3_alignment_mode(inputs, h3_variant),
+                    h3_settings["duration_seconds"],
+                )
+            except (H3PromptError, ValueError) as exc:
+                return ToolResult(
+                    success=False,
+                    error=str(exc),
+                    data={
+                        "provider": "comfyui",
+                        "model": "MiniMax-H3",
+                        "errors": getattr(exc, "errors", [str(exc)]),
+                    },
+                )
 
         if not self._client.is_available():
             return ToolResult(
@@ -501,10 +725,84 @@ class ComfyUIVideo(BaseTool):
             inputs.get("output_path", f"comfyui_video_{operation}_{seed}.mp4")
         )
 
+        h3_plan: dict[str, Any] | None = None
+        h3_custom_warnings: list[str] = []
         try:
-            if custom_workflow:
+            if h3_local_builtin:
+                assert h3_variant is not None and h3_settings is not None and h3_prompt is not None
+                try:
+                    h3_plan = resolve_h3_model_plan(
+                        self._client.list_models(),
+                        h3_variant,
+                        requested_quant=inputs.get("h3_quant"),
+                        vram_mb=self._client.gpu_vram_mb(),
+                    )
+                except H3ModelSelectionError as exc:
+                    return ToolResult(
+                        success=False,
+                        error=str(exc),
+                        data={
+                            "provider": "comfyui",
+                            "model": "MiniMax-H3",
+                            "missing_models": exc.missing_models,
+                        },
+                    )
+                self._require_h3_nodes(h3_plan)
+                workflow, output_node = self._build_h3_local_workflow(
+                    inputs,
+                    seed,
+                    output_path,
+                    h3_variant,
+                    h3_settings,
+                    h3_plan,
+                    h3_prompt,
+                )
+            elif custom_workflow:
                 workflow = self._load_custom_workflow(inputs)
                 output_node = str(inputs["output_node"])
+                if model_family == "minimax_h3_local":
+                    errors, h3_custom_warnings = self._validate_h3_custom_workflow(
+                        workflow, inputs
+                    )
+                    if errors:
+                        return ToolResult(
+                            success=False,
+                            error=(
+                                "MiniMax H3 custom workflow settings need fixing: "
+                                + "; ".join(errors)
+                            ),
+                            data={
+                                "provider": "comfyui",
+                                "model": "MiniMax-H3",
+                                "errors": errors,
+                                "warnings": h3_custom_warnings,
+                            },
+                        )
+                    if self._has_h3_conditioning_node(workflow):
+                        try:
+                            custom_duration = (
+                                float(inputs["duration"])
+                                if inputs.get("duration") is not None
+                                else 5.0
+                            )
+                            h3_prompt = self._h3_prompt_for(
+                                inputs,
+                                self._h3_custom_alignment_mode(workflow, inputs),
+                                custom_duration,
+                            )
+                        except (H3PromptError, ValueError) as exc:
+                            return ToolResult(
+                                success=False,
+                                error=str(exc),
+                                data={
+                                    "provider": "comfyui",
+                                    "model": "MiniMax-H3",
+                                    "errors": getattr(exc, "errors", [str(exc)]),
+                                },
+                            )
+                        for node in workflow.values():
+                            if node.get("class_type") in _H3_CONDITIONING_NODES:
+                                node.setdefault("inputs", {})["prompt"] = h3_prompt
             elif model_family in partner_nodes:
                 node_class = partner_nodes[model_family]
                 if not self._client.has_node(node_class):
@@ -521,7 +819,14 @@ class ComfyUIVideo(BaseTool):
                 workflow, output_node = self._build_t2v(inputs, seed, output_path)
 
             provenance = self._workflow_provenance(
-                inputs, custom_workflow, output_node, operation, workflow, model_family
+                inputs,
+                custom_workflow,
+                output_node,
+                operation,
+                workflow,
+                model_family,
+                h3_plan=h3_plan,
+                h3_settings=h3_settings,
             )
             paths = self._client.generate(
                 workflow,
@@ -551,12 +856,13 @@ class ComfyUIVideo(BaseTool):
                 success=False, error=f"ComfyUI video generation failed: {exc}"
             )
 
-        model_name = self._model_name(inputs, custom_workflow)
+        model_name = self._model_name(inputs, custom_workflow, h3_plan)
         partner_execution = model_family in partner_nodes and not custom_workflow
+        prompt_used = h3_prompt if h3_prompt is not None else inputs.get("prompt")
         result_data: dict[str, Any] = {
             "provider": "comfyui",
             "model": model_name,
-            "prompt": inputs["prompt"],
+            "prompt": prompt_used,
             "operation": operation,
             "output": str(paths[0]),
             "format": "mp4",
@@ -564,7 +870,38 @@ class ComfyUIVideo(BaseTool):
             "hosted": partner_execution,
             "network_required": partner_execution,
         }
-        if partner_execution:
+        if h3_custom_warnings:
+            result_data["warnings"] = h3_custom_warnings
+        if h3_local_builtin and h3_settings is not None and h3_plan is not None:
+            result_data.update(
+                {
+                    "width": h3_settings["width"],
+                    "height": h3_settings["height"],
+                    "num_frames": h3_settings["num_frames"],
+                    "fps": _H3_FPS,
+                    "duration_seconds": h3_settings["duration_seconds"],
+                    "h3_settings": h3_settings,
+                    "h3_model_plan": {
+                        key: h3_plan[key]
+                        for key in (
+                            "variant",
+                            "checkpoint",
+                            "quantization",
+                            "text_encoder",
+                            "video_vae",
+                            "audio_vae",
+                            "estimated_vram_mb",
+                            "vram_mb",
+                            "fits_vram",
+                        )
+                    },
+                }
+            )
+            if h3_prompt:
+                result_data["prompt_warnings"] = h3_prompt_warnings(
+                    h3_prompt, duration=h3_settings["duration_seconds"]
+                )
+        elif partner_execution:
             result_data.update(
                 {
                     "duration_seconds": int(inputs.get("duration", 5)),
@@ -610,6 +947,493 @@ class ComfyUIVideo(BaseTool):
             seed=seed,
             model=model_name,
         )
+
+    # ------------------------------------------------------------------
+    # MiniMax H3 local helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _h3_variant(inputs: dict[str, Any]) -> str:
+        operation = str(inputs.get("operation") or "text_to_video")
+        if operation not in _H3_OPERATION_VARIANTS:
+            raise ValueError(
+                f"MiniMax H3 local does not support operation {operation!r}; "
+                f"use one of {', '.join(sorted(_H3_OPERATION_VARIANTS))}"
+            )
+        plural_refs = bool(
+            inputs.get("reference_image_paths")
+            or inputs.get("reference_video_paths")
+            or inputs.get("reference_audio_paths")
+        )
+        if inputs.get("reference_video_paths") or inputs.get("reference_audio_paths"):
+            raise ValueError(
+                "MiniMax H3 local built-in builder wires image references only; "
+                "pass reference video/audio through a custom workflow_json or use "
+                "the hosted H3 routes"
+            )
+        if plural_refs and _H3_OPERATION_VARIANTS[operation] != "ref2va":
+            raise ValueError(
+                "reference_image_paths / reference videos / reference audio need "
+                "operation='reference_to_video' (ref2va checkpoint)"
+            )
+        has_reference_task = _H3_OPERATION_VARIANTS[operation] == "ref2va" or bool(
+            inputs.get("reference_video_paths")
+            or inputs.get("reference_audio_paths")
+        )
+        expected = "ref2va" if has_reference_task else "fl2va"
+        explicit = str(inputs.get("h3_variant") or "auto").lower()
+        if explicit != "auto":
+            if explicit not in {"fl2va", "ref2va"}:
+                raise ValueError(
+                    f"h3_variant must be 'auto', 'fl2va' or 'ref2va' (got {explicit!r})"
+                )
+            if explicit != expected:
+                raise ValueError(
+                    f"MiniMax H3 checkpoint mismatch: h3_variant={explicit!r} but "
+                    f"operation {operation!r} needs {expected!r}. fl2va is the "
+                    "text/first+last-frame checkpoint and ref2va is the "
+                    "reference-conditioned checkpoint; ComfyUI fails silently "
+                    "when the wrong one is loaded."
+                )
+            return explicit
+        return expected
+
+    @staticmethod
+    def _h3_settings(inputs: dict[str, Any], variant: str) -> dict[str, Any]:
+        steps_raw = inputs.get(
+            "steps", inputs.get("num_inference_steps", _H3_DEFAULT_STEPS)
+        )
+        try:
+            steps = int(steps_raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"MiniMax H3 local steps must be an integer (got {steps_raw!r})")
+        if steps < _H3_MIN_STEPS:
+            raise ValueError(
+                f"MiniMax H3 local requires at least {_H3_MIN_STEPS} sampling "
+                f"steps (got {steps}). 4/8-step turbo results depend on a turbo "
+                "LoRA and a custom workflow; the built-in H3-Base graph is not "
+                "trained for 8 steps."
+            )
+        cfg_raw = inputs.get("cfg", inputs.get("guidance", 1.0))
+        try:
+            cfg = float(cfg_raw)
+        except (TypeError, ValueError):
+            raise ValueError(f"MiniMax H3 local cfg must be a number (got {cfg_raw!r})")
+        if abs(cfg - 1.0) > 1e-6:
+            raise ValueError(
+                f"MiniMax H3 is distilled and CFG-free: cfg/guidance must be 1.0 "
+                f"(got {cfg:g}). Values above 1.0 abort the base model."
+            )
+        resolution = inputs.get("resolution")
+        if resolution is not None and str(resolution).strip().lower() == "2k":
+            raise ValueError(
+                "MiniMax H3 local open weights cap at 768p (short edge <= 768, "
+                "max 768x1344). 2K is hosted-only (H3-Regenerate-2K / hosted API)."
+            )
+        if variant == "fl2va" and str(inputs.get("operation") or "") == "first_last_frame_to_video":
+            first = (
+                inputs.get("reference_image_path")
+                or inputs.get("reference_image_url")
+                or inputs.get("first_frame_image")
+            )
+            last = inputs.get("last_image_path") or inputs.get("last_frame_image")
+            if not (first and last):
+                raise ValueError(
+                    "operation='first_last_frame_to_video' needs "
+                    "reference_image_path (first frame) and last_image_path (last frame)"
+                )
+        num_frames = h3_frame_length(inputs.get("duration"), inputs.get("num_frames"))
+        width, height = h3_canvas(
+            inputs.get("width"),
+            inputs.get("height"),
+            str(inputs.get("aspect_ratio") or "16:9"),
+        )
+        return {
+            "variant": variant,
+            "steps": steps,
+            "cfg": 1.0,
+            "sampler": _H3_SAMPLER,
+            "scheduler": _H3_SCHEDULER,
+            "denoise": 1.0,
+            "fps": _H3_FPS,
+            "width": width,
+            "height": height,
+            "num_frames": num_frames,
+            "duration_seconds": round(num_frames / _H3_FPS, 3),
+        }
+
+    @staticmethod
+    def _h3_alignment_mode(inputs: dict[str, Any], variant: str) -> str:
+        if variant == "ref2va":
+            return "ref2va"
+        first = (
+            inputs.get("reference_image_path")
+            or inputs.get("reference_image_url")
+            or inputs.get("first_frame_image")
+        )
+        last = inputs.get("last_image_path") or inputs.get("last_frame_image")
+        if first and last:
+            return "fl2va"
+        if first:
+            return "i2va"
+        if last:
+            return "l2va"
+        return "t2va"
+
+    @staticmethod
+    def _h3_prompt_for(
+        inputs: dict[str, Any], alignment_mode: str, duration: float | None
+    ) -> str:
+        script = inputs.get("script") if isinstance(inputs.get("script"), dict) else None
+        scene_plan = (
+            inputs.get("scene_plan")
+            if isinstance(inputs.get("scene_plan"), dict)
+            else None
+        )
+        shots = inputs.get("shots") if isinstance(inputs.get("shots"), list) else None
+        idea = inputs.get("prompt")
+        structured = any((script, scene_plan, shots))
+        if not structured and not (isinstance(idea, str) and idea.strip()):
+            raise H3PromptError(
+                "MiniMax H3 local needs a prompt, script, scene_plan or shots"
+            )
+        style = inputs["style"] if "style" in inputs else DEFAULT_STYLE
+        return build_h3_prompt(
+            idea=None if structured else idea,
+            script=script,
+            scene_plan=scene_plan,
+            shots=shots,
+            soundscape=inputs.get("soundscape"),
+            music=inputs.get("music"),
+            style=style,
+            language=str(inputs.get("language") or "English"),
+            duration=float(duration) if duration is not None else None,
+            silent=bool(inputs.get("silent", False)),
+            alignment_mode=alignment_mode,
+        )
+
+    def _require_h3_nodes(self, plan: dict[str, Any]) -> None:
+        conditioning = (
+            "MiniMaxH3ReferenceToVideo"
+            if plan["variant"] == "ref2va"
+            else "MiniMaxH3ImageToVideo"
+        )
+        required = {
+            conditioning,
+            "VAELoader",
+            "KSamplerSelect",
+            "BasicScheduler",
+            "BasicGuider",
+            "RandomNoise",
+            "SamplerCustomAdvanced",
+            "VAEDecode",
+            "VAEDecodeAudio",
+            "CreateVideo",
+            "SaveVideo",
+        }
+        if plan["denoiser_loader"] == "UnetLoaderGGUF":
+            required.add("UnetLoaderGGUF")
+        if plan["text_encoder_loader"] == "CLIPLoaderGGUF":
+            required.add("CLIPLoaderGGUF")
+        missing = sorted(
+            node for node in required if not self._client.has_node(node)
+        )
+        if not missing:
+            return
+        hint = " Update ComfyUI to >=0.30.0 for the MiniMax H3 nodes."
+        if any(n in {"UnetLoaderGGUF", "CLIPLoaderGGUF"} for n in missing):
+            hint += (
+                " Install the ComfyUI-GGUF custom node for .gguf weights, or "
+                "install the Comfy-Org safetensors checkpoints instead."
+            )
+        raise ComfyUIError(
+            "ComfyUI server is missing node classes required for local MiniMax "
+            f"H3: {', '.join(missing)}.{hint}"
+        )
+
+    def _build_h3_local_workflow(
+        self,
+        inputs: dict[str, Any],
+        seed: int,
+        output_path: Path,
+        variant: str,
+        settings: dict[str, Any],
+        plan: dict[str, Any],
+        prompt_text: str,
+    ) -> tuple[dict[str, Any], str]:
+        first_path = inputs.get("reference_image_path") or inputs.get("first_frame_image")
+        if not first_path and inputs.get("reference_image_url"):
+            resp = requests.get(inputs["reference_image_url"], timeout=60)
+            resp.raise_for_status()
+            first_path = str(output_path.with_suffix(".h3_first.png"))
+            Path(first_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(first_path).write_bytes(resp.content)
+        last_path = inputs.get("last_image_path") or inputs.get("last_frame_image")
+
+        workflow: dict[str, Any] = {
+            "1": {
+                "class_type": plan["denoiser_loader"],
+                "inputs": {"unet_name": plan["checkpoint"]},
+            },
+            "2": {
+                "class_type": plan["text_encoder_loader"],
+                "inputs": {"clip_name": plan["text_encoder"], "type": "minimax"},
+            },
+            "3": {
+                "class_type": "VAELoader",
+                "inputs": {"vae_name": plan["video_vae"]},
+            },
+            "4": {
+                "class_type": "VAELoader",
+                "inputs": {"vae_name": plan["audio_vae"]},
+            },
+            "6": {
+                "class_type": "KSamplerSelect",
+                "inputs": {"sampler_name": _H3_SAMPLER},
+            },
+            "7": {
+                "class_type": "BasicScheduler",
+                "inputs": {
+                    "model": ["1", 0],
+                    "scheduler": _H3_SCHEDULER,
+                    "steps": settings["steps"],
+                    "denoise": settings["denoise"],
+                },
+            },
+            "8": {
+                "class_type": "BasicGuider",
+                "inputs": {"model": ["1", 0], "conditioning": ["5", 0]},
+            },
+            "9": {
+                "class_type": "RandomNoise",
+                "inputs": {"noise_seed": seed},
+            },
+            "12": {
+                "class_type": "SamplerCustomAdvanced",
+                "inputs": {
+                    "noise": ["9", 0],
+                    "guider": ["8", 0],
+                    "sampler": ["6", 0],
+                    "sigmas": ["7", 0],
+                    "latent_image": ["5", 1],
+                },
+            },
+            "13": {
+                "class_type": "VAEDecode",
+                "inputs": {"samples": ["12", 0], "vae": ["3", 0]},
+            },
+            "14": {
+                "class_type": "VAEDecodeAudio",
+                "inputs": {"samples": ["12", 0], "vae": ["4", 0]},
+            },
+            "15": {
+                "class_type": "CreateVideo",
+                "inputs": {"images": ["13", 0], "audio": ["14", 0], "fps": _H3_FPS},
+            },
+            "16": {
+                "class_type": "SaveVideo",
+                "inputs": {
+                    "video": ["15", 0],
+                    "filename_prefix": f"video/{output_path.stem}",
+                    "format": "auto",
+                    "codec": "auto",
+                },
+            },
+        }
+        if plan["denoiser_loader"] == "UNETLoader":
+            workflow["1"]["inputs"]["weight_dtype"] = "default"
+        if plan["text_encoder_loader"] == "CLIPLoader":
+            workflow["2"]["inputs"]["device"] = "default"
+
+        if variant == "ref2va":
+            ref_paths = [str(p) for p in (inputs.get("reference_image_paths") or [])]
+            if not ref_paths and inputs.get("reference_image_path"):
+                ref_paths = [str(inputs["reference_image_path"])]
+            if len(ref_paths) > 9:
+                raise ValueError("MiniMax H3 ref2va accepts at most 9 reference images")
+            cond_inputs: dict[str, Any] = {
+                "clip": ["2", 0],
+                "vae": ["3", 0],
+                "audio_vae": ["4", 0],
+                "prompt": prompt_text,
+                "width": settings["width"],
+                "height": settings["height"],
+                "length": settings["num_frames"],
+                "ref_image_size": "match",
+            }
+            for index, ref_path in enumerate(ref_paths):
+                node_id = str(20 + index)
+                upload_name = (
+                    f"om_h3_ref_{index + 1}_{output_path.stem}"
+                    f"{Path(ref_path).suffix or '.png'}"
+                )
+                server_name = self._client.upload_image(Path(ref_path), upload_name)
+                workflow[node_id] = {
+                    "class_type": "LoadImage",
+                    "inputs": {"image": server_name},
+                }
+                cond_inputs[f"ref_images.ref_image_{index}"] = [node_id, 0]
+            workflow["5"] = {
+                "class_type": "MiniMaxH3ReferenceToVideo",
+                "inputs": cond_inputs,
+            }
+        else:
+            cond_inputs = {
+                "clip": ["2", 0],
+                "vae": ["3", 0],
+                "prompt": prompt_text,
+                "width": settings["width"],
+                "height": settings["height"],
+                "length": settings["num_frames"],
+            }
+            if first_path:
+                server_name = self._client.upload_image(
+                    Path(first_path),
+                    f"om_h3_first_{output_path.stem}{Path(first_path).suffix or '.png'}",
+                )
+                workflow["10"] = {
+                    "class_type": "LoadImage",
+                    "inputs": {"image": server_name},
+                }
+                cond_inputs["first_frame"] = ["10", 0]
+            if last_path:
+                server_name = self._client.upload_image(
+                    Path(last_path),
+                    f"om_h3_last_{output_path.stem}{Path(last_path).suffix or '.png'}",
+                )
+                workflow["11"] = {
+                    "class_type": "LoadImage",
+                    "inputs": {"image": server_name},
+                }
+                cond_inputs["last_frame"] = ["11", 0]
+            workflow["5"] = {
+                "class_type": "MiniMaxH3ImageToVideo",
+                "inputs": cond_inputs,
+            }
+        return workflow, _H3_OUTPUT_NODE
+
+    @staticmethod
+    def _has_h3_conditioning_node(workflow: dict[str, Any]) -> bool:
+        return any(
+            isinstance(node, dict)
+            and node.get("class_type") in _H3_CONDITIONING_NODES
+            for node in workflow.values()
+        )
+
+    @staticmethod
+    def _h3_custom_alignment_mode(
+        workflow: dict[str, Any], inputs: dict[str, Any]
+    ) -> str:
+        for node in workflow.values():
+            if not isinstance(node, dict):
+                continue
+            if node.get("class_type") == "MiniMaxH3ReferenceToVideo":
+                return "ref2va"
+            if node.get("class_type") == "MiniMaxH3ImageToVideo":
+                ins = node.get("inputs", {})
+                first = ins.get("first_frame") is not None
+                last = ins.get("last_frame") is not None
+                if first and last:
+                    return "fl2va"
+                if first:
+                    return "i2va"
+                if last:
+                    return "l2va"
+                return "t2va"
+        return "t2va"
+
+    @staticmethod
+    def _validate_h3_custom_workflow(
+        workflow: dict[str, Any], inputs: dict[str, Any]
+    ) -> tuple[list[str], list[str]]:
+        errors: list[str] = []
+        warnings: list[str] = []
+        nodes = {str(node_id): node for node_id, node in workflow.items() if isinstance(node, dict)}
+        cond_classes = {node.get("class_type") for node in nodes.values()}
+        for node_id, node in nodes.items():
+            cls = node.get("class_type")
+            ins = node.get("inputs", {}) or {}
+            if cls in {"KSampler", "KSamplerAdvanced"}:
+                cfg = ins.get("cfg")
+                if isinstance(cfg, (int, float)) and abs(float(cfg) - 1.0) > 1e-6:
+                    errors.append(
+                        f"node {node_id} ({cls}) cfg={cfg}; MiniMax H3 is "
+                        "CFG-free and needs cfg=1.0 (above 1.0 aborts/degrades)"
+                    )
+                steps = ins.get("steps")
+                if isinstance(steps, (int, float)) and int(steps) < _H3_MIN_STEPS:
+                    errors.append(
+                        f"node {node_id} ({cls}) has {steps} steps; use at least "
+                        f"{_H3_MIN_STEPS} for H3-Base (8 steps only works with "
+                        "the turbo LoRA, which this workflow does not declare)"
+                    )
+                if ins.get("sampler_name") not in (None, _H3_SAMPLER):
+                    warnings.append(
+                        f"node {node_id} uses sampler {ins.get('sampler_name')!r}; "
+                        f"the official MiniMax H3 graph uses {_H3_SAMPLER!r}"
+                    )
+                if ins.get("scheduler") not in (None, _H3_SCHEDULER):
+                    warnings.append(
+                        f"node {node_id} uses scheduler {ins.get('scheduler')!r}; "
+                        f"the official MiniMax H3 graph uses {_H3_SCHEDULER!r}"
+                    )
+            elif cls == "BasicScheduler":
+                steps = ins.get("steps")
+                if isinstance(steps, (int, float)) and int(steps) < _H3_MIN_STEPS:
+                    errors.append(
+                        f"node {node_id} (BasicScheduler) has {steps} steps; use "
+                        f"at least {_H3_MIN_STEPS} for H3-Base"
+                    )
+                if ins.get("scheduler") not in (None, _H3_SCHEDULER):
+                    warnings.append(
+                        f"node {node_id} uses scheduler {ins.get('scheduler')!r}; "
+                        f"the official MiniMax H3 graph uses {_H3_SCHEDULER!r}"
+                    )
+                denoise = ins.get("denoise")
+                if isinstance(denoise, (int, float)) and abs(float(denoise) - 1.0) > 1e-6:
+                    warnings.append(
+                        f"node {node_id} uses denoise={denoise}; MiniMax H3 local "
+                        "uses denoise 1.0"
+                    )
+            elif cls == "CFGGuider":
+                cfg = ins.get("cfg")
+                if isinstance(cfg, (int, float)) and abs(float(cfg) - 1.0) > 1e-6:
+                    errors.append(
+                        f"node {node_id} (CFGGuider) cfg={cfg}; MiniMax H3 needs cfg=1.0"
+                    )
+            elif cls in {"UNETLoader", "UnetLoaderGGUF"}:
+                name = str(ins.get("unet_name") or "")
+                if "MiniMaxH3ReferenceToVideo" in cond_classes and "fl2va" in name.lower():
+                    errors.append(
+                        f"node {node_id} loads {name} (fl2va) but the graph uses "
+                        "MiniMaxH3ReferenceToVideo, which needs a ref2va checkpoint; "
+                        "ComfyUI does not error on the wrong checkpoint"
+                    )
+                if "MiniMaxH3ImageToVideo" in cond_classes and "ref2va" in name.lower():
+                    errors.append(
+                        f"node {node_id} loads {name} (ref2va) but the graph uses "
+                        "MiniMaxH3ImageToVideo, which needs an fl2va checkpoint; "
+                        "ComfyUI does not error on the wrong checkpoint"
+                    )
+        if cond_classes & set(_H3_CONDITIONING_NODES):
+            if "VAEDecodeAudio" not in cond_classes:
+                warnings.append(
+                    "custom H3 workflow has no VAEDecodeAudio node; the "
+                    "generated stereo audio track will be dropped"
+                )
+            explicit = str(inputs.get("h3_variant") or "auto").lower()
+            if explicit in {"fl2va", "ref2va"}:
+                expected = (
+                    "ref2va"
+                    if "MiniMaxH3ReferenceToVideo" in cond_classes
+                    else "fl2va"
+                )
+                if explicit != expected:
+                    errors.append(
+                        f"h3_variant={explicit!r} does not match the custom "
+                        f"workflow's conditioning node (needs {expected!r})"
+                    )
+        return errors, warnings
 
     # ------------------------------------------------------------------
     # Workflow builders
@@ -724,7 +1548,16 @@ class ComfyUIVideo(BaseTool):
         return ComfyUIClient.load_workflow(Path(inputs["workflow_path"]))
 
     @staticmethod
-    def _model_name(inputs: dict[str, Any], custom_workflow: bool) -> str:
+    def _model_name(
+        inputs: dict[str, Any],
+        custom_workflow: bool,
+        h3_plan: dict[str, Any] | None = None,
+    ) -> str:
+        if h3_plan is not None:
+            return (
+                f"MiniMax-H3 (local, {h3_plan['variant']}, "
+                f"{h3_plan['quantization']})"
+            )
         if not custom_workflow:
             return {
                 "wan2.2": "wan2.2-14b-fp8-4step",
@@ -751,12 +1584,35 @@ class ComfyUIVideo(BaseTool):
         operation: str,
         workflow: dict[str, Any],
         model_family: str,
+        h3_plan: dict[str, Any] | None = None,
+        h3_settings: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         partner_nodes = {
             "gemini_omni_flash": "GeminiVideoOmni",
             "seedance_2.5": "ByteDance2TextToVideoNode",
             "minimax_h3_api": "MinimaxHailuo03TextToVideoNode",
         }
+        if h3_plan is not None:
+            return {
+                "source": "bundled_minimax_h3_local",
+                "workflow": f"minimax-h3-local-{h3_plan['variant']}",
+                "variant": h3_plan["variant"],
+                "checkpoint": h3_plan["checkpoint"],
+                "quantization": h3_plan["quantization"],
+                "text_encoder": h3_plan["text_encoder"],
+                "video_vae": h3_plan["video_vae"],
+                "audio_vae": h3_plan["audio_vae"],
+                "settings": h3_settings,
+                "vram": {
+                    "estimated_mb": h3_plan["estimated_vram_mb"],
+                    "gpu_vram_mb": h3_plan["vram_mb"],
+                    "fits_vram": h3_plan["fits_vram"],
+                },
+                "workflow_hash_sha256": workflow_hash(workflow),
+                "model_stack": h3_plan["model_stack"],
+                "model_stack_source": "auto_selected_for_hardware",
+                "output_node": output_node,
+            }
         if not custom_workflow and model_family in partner_nodes:
             return {
                 "source": "comfyui_partner_node",
